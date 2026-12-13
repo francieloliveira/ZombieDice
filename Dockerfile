@@ -8,6 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 COPY jogo.py ranking.py servidor.py ./
+COPY web/ ./web/
 
 RUN useradd --system --no-create-home zumbi && mkdir /data && chown zumbi /data
 USER zumbi

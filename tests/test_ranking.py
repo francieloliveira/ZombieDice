@@ -129,5 +129,26 @@ class TestRotaRanking(unittest.TestCase):
         self.assertEqual(dados["voce"]["posicao"], 2)
 
 
+class TestPagina(unittest.TestCase):
+    def test_raiz_serve_a_mesa_web(self):
+        async def cenario():
+            servidor = ServidorHTTPWebSocket("127.0.0.1", 0, ServidorPartidas())
+            srv = await servidor.iniciar()
+            porta = srv.sockets[0].getsockname()[1]
+            reader, writer = await asyncio.open_connection("127.0.0.1", porta)
+            writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            await writer.drain()
+            resposta = await reader.read()
+            writer.close()
+            await servidor.fechar()
+            return resposta
+
+        cabecalho, _, corpo = asyncio.run(cenario()).partition(b"\r\n\r\n")
+        self.assertIn(b"200 OK", cabecalho)
+        self.assertIn(b"text/html", cabecalho)
+        self.assertIn(b"Zombie Dice", corpo)
+        self.assertIn(b"jogador_id", corpo)
+
+
 if __name__ == "__main__":
     unittest.main()

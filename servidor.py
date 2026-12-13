@@ -12,6 +12,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import random
 import secrets
 import struct
@@ -32,6 +33,7 @@ class MensagemGrande(ValueError):
 # Opcodes WebSocket (RFC 6455, §5.2)
 OP_CONTINUACAO, OP_TEXTO, OP_FECHAR, OP_PING, OP_PONG = 0x0, 0x1, 0x8, 0x9, 0xA
 TAMANHO_MAXIMO = 65536
+PAGINA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web", "index.html")
 
 
 class Sala:
@@ -237,6 +239,8 @@ class ServidorHTTPWebSocket:
                 await self._websocket(reader, writer, headers)
             elif len(partes) >= 2 and partes[0] == "GET" and urlparse(partes[1]).path == "/ranking":
                 await self._resposta(writer, 200, self._ranking(partes[1]))
+            elif len(partes) >= 2 and partes[0] == "GET" and urlparse(partes[1]).path in ("/", "/index.html"):
+                await self._pagina(writer)
             elif len(partes) >= 2 and partes[1] == "/health":
                 await self._resposta(writer, 200, {"status": "ok"})
             elif len(partes) >= 2 and partes[1] == "/rooms" and partes[0] == "POST":
@@ -269,6 +273,19 @@ class ServidorHTTPWebSocket:
             limite = 50
         jogador = consulta.get("jogador", [None])[0]
         return {"ranking": tabela.top(limite), "voce": tabela.jogador(jogador) if jogador else None}
+
+    async def _pagina(self, writer):
+        """A mesa para jogar no navegador (web/index.html), no mesmo endereço do WebSocket."""
+        try:
+            with open(PAGINA, "rb") as arquivo:
+                corpo = arquivo.read()
+        except OSError:
+            await self._resposta(writer, 404, {"erro": "página não encontrada"})
+            return
+        writer.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+                      "Cache-Control: no-cache\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                      % len(corpo)).encode() + corpo)
+        await writer.drain()
 
     async def _resposta(self, writer, status, payload):
         corpo = json.dumps(payload, ensure_ascii=False).encode()
@@ -392,8 +409,6 @@ async def servir(host="127.0.0.1", port=8765, caminho_ranking="ranking.sqlite3")
 
 
 if __name__ == "__main__":
-    import os
-
     # No container, ZD_HOST=0.0.0.0; fora dele o padrão continua só local.
     # ZD_RANKING: arquivo SQLite do ranking; no container fica no volume /data.
     asyncio.run(servir(os.environ.get("ZD_HOST", "127.0.0.1"),
