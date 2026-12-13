@@ -1,0 +1,9 @@
+services:
+  zombiedice:
+    build: .
+    image: zombiedice-servidor
+    container_name: zombiedice
+    restart: unless-stopped
+    # Aberto na rede: o app aponta para ws://<IP desta máquina>:8000
+    ports:
+      - "8000:8000"

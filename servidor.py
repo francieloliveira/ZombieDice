@@ -283,4 +283,8 @@ async def servir(host="127.0.0.1", port=8765):
 
 
 if __name__ == "__main__":
-    asyncio.run(servir())
+    import os
+
+    # No container, ZD_HOST=0.0.0.0; fora dele o padrão continua só local.
+    asyncio.run(servir(os.environ.get("ZD_HOST", "127.0.0.1"),
+                       int(os.environ.get("ZD_PORT", "8765"))))
