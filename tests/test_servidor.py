@@ -48,6 +48,77 @@ class TestServidorPartidas(unittest.TestCase):
         self.assertEqual(len(estado["placar"]), 3)
 
 
+class SempreRandom(object):
+    """Tira sempre o primeiro dado do tubo e sempre a mesma face.
+
+    choice também escolhe o próximo jogador: para listas de nomes, o primeiro.
+    """
+
+    def __init__(self, face):
+        self.face = face
+
+    def randrange(self, n):
+        return 0
+
+    def choice(self, seq):
+        return self.face if self.face in seq else seq[0]
+
+
+class TestServidorFimDePartida(unittest.TestCase):
+    def nova_sala(self, face):
+        servidor = ServidorPartidas(rng=SempreRandom(face))
+        sala = servidor.criar("Ana")
+        servidor.entrar(sala.codigo, "Beto")
+        return servidor, sala
+
+    def test_parar_passa_a_vez(self):
+        servidor, sala = self.nova_sala("P")
+        primeiro = sala.partida.jogador_atual
+        servidor.agir(sala, primeiro, "rolar")
+        estado = servidor.agir(sala, primeiro, "parar")
+        self.assertNotEqual(estado["jogador_atual"], primeiro)
+        self.assertFalse(estado["encerrada"])
+
+    def test_todos_eliminados_encerram_a_partida(self):
+        servidor, sala = self.nova_sala("T")
+        primeiro = sala.partida.jogador_atual
+        estado = servidor.agir(sala, primeiro, "rolar")  # 3 tiros: eliminado
+        self.assertEqual(estado["eliminados"], [primeiro])
+        self.assertFalse(estado["encerrada"])
+        segundo = estado["jogador_atual"]
+        estado = servidor.agir(sala, segundo, "rolar")
+        self.assertTrue(estado["encerrada"])
+        self.assertEqual(estado["motivo_fim"], "todos_eliminados")
+        self.assertIsNone(estado["vencedor"])
+        self.assertIsNone(estado["jogador_atual"])
+        self.assertEqual(sorted(estado["eliminados"]), ["Ana", "Beto"])
+
+    def test_acao_depois_de_todos_eliminados_tem_erro_claro(self):
+        servidor, sala = self.nova_sala("T")
+        servidor.agir(sala, sala.partida.jogador_atual, "rolar")
+        servidor.agir(sala, sala.partida.jogador_atual, "rolar")
+        antes = sala.estado()
+        with self.assertRaisesRegex(ErroAcao, "partida encerrada: todos foram eliminados"):
+            servidor.agir(sala, "Ana", "rolar")
+        self.assertEqual(sala.estado(), antes)
+
+    def test_vitoria_encerra_e_recusa_acoes_e_entradas(self):
+        servidor, sala = self.nova_sala("C")
+        vencedor = sala.partida.jogador_atual
+        for _ in range(5):  # 3 cérebros por rolagem: 15 >= 13
+            estado = servidor.agir(sala, vencedor, "rolar")
+            if estado["encerrada"]:
+                break
+        self.assertEqual(estado["motivo_fim"], "vitoria")
+        self.assertEqual(estado["vencedor"], vencedor)
+        for nome in ("Ana", "Beto"):
+            with self.assertRaisesRegex(ErroAcao, "partida encerrada: %s venceu" % vencedor):
+                servidor.agir(sala, nome, "rolar")
+        with self.assertRaisesRegex(ErroAcao, "partida encerrada"):
+            servidor.entrar(sala.codigo, "Caio")
+        self.assertEqual(sala.nomes, ["Ana", "Beto"])
+
+
 class TestServidorWebSocket(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.app = ServidorHTTPWebSocket(port=0, gerenciador=ServidorPartidas(rng=random.Random(23)))

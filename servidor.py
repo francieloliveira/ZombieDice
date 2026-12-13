@@ -29,6 +29,17 @@ class Sala:
         self.clientes = set()
         self.resultado = None
         self.jogadas = 0
+        self.motivo_fim = None  # None, "vitoria" ou "todos_eliminados"
+
+    @property
+    def encerrada(self):
+        return self.motivo_fim is not None
+
+    def recusar_se_encerrada(self):
+        if self.motivo_fim == "vitoria":
+            raise ErroAcao("partida encerrada: %s venceu" % self.partida.vencedor)
+        if self.motivo_fim == "todos_eliminados":
+            raise ErroAcao("partida encerrada: todos foram eliminados")
 
     def estado(self, erro=None):
         p = self.partida
@@ -44,6 +55,8 @@ class Sala:
             "vencedor": p.vencedor if p else None,
             "eliminados": list(p.eliminados) if p else [],
             "resultado": self.resultado,
+            "encerrada": self.encerrada,
+            "motivo_fim": self.motivo_fim,
         }
         # O estado público contém apenas o necessário para desenhar a mesa.
         # O tubo, os dados pendentes e a semente pertencem ao servidor.
@@ -70,6 +83,7 @@ class ServidorPartidas:
         sala = self.salas.get(str(codigo).upper())
         if not sala:
             raise ErroAcao("sala não encontrada")
+        sala.recusar_se_encerrada()
         nome = self._nome(nome)
         if nome in sala.nomes:
             raise ErroAcao("nome já está nesta sala")
@@ -95,6 +109,7 @@ class ServidorPartidas:
         p = sala.partida
         if not p:
             raise ErroAcao("a partida ainda não começou")
+        sala.recusar_se_encerrada()
         if nome != p.jogador_atual:
             raise ErroAcao("ação recusada: não é a vez de %s" % p.jogador_atual)
         if acao == "rolar":
@@ -110,6 +125,7 @@ class ServidorPartidas:
                 self._avancar(sala)
             elif status == jogo.STATUS_VITORIA:
                 p.finalizar_vitoria(nome)
+                sala.motivo_fim = "vitoria"
         elif acao == "parar":
             p.parar_turno(nome)
             sala.jogadas += 1
@@ -130,6 +146,9 @@ class ServidorPartidas:
             proximo = p.proximo_jogador()
         if proximo:
             p.iniciar_turno(proximo)
+        else:
+            # Ninguém pode mais jogar: a partida termina sem vencedor.
+            sala.motivo_fim = "todos_eliminados"
 
     @staticmethod
     def _nome(nome):
