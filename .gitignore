@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 partida_gui.json
+ranking.sqlite3

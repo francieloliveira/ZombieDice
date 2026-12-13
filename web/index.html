@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Zombie Dice</title>
+<style>
+  :root { color-scheme: dark; --bg:#14110f; --card:#231e1a; --txt:#f3ece4; --mut:#a99c8f; --acc:#7bc043; --red:#d64545; --yel:#e8c547; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system, system-ui, sans-serif; background:var(--bg); color:var(--txt); padding:env(safe-area-inset-top) 16px 24px; }
+  h1 { font-size:28px; margin:16px 0 4px; }
+  .mut { color:var(--mut); font-size:14px; }
+  .card { background:var(--card); border-radius:14px; padding:16px; margin:12px 0; }
+  input, button { font:inherit; font-size:17px; border-radius:10px; border:0; padding:12px 14px; width:100%; }
+  input { background:#0f0d0b; color:var(--txt); margin:6px 0; }
+  button { background:var(--acc); color:#10200a; font-weight:600; margin-top:8px; }
+  button.sec { background:#3a322b; color:var(--txt); }
+  button:disabled { opacity:.4; }
+  .row { display:flex; gap:10px; }
+  .dice { display:flex; gap:10px; justify-content:center; margin:12px 0; min-height:72px; }
+  .die { width:72px; height:72px; border-radius:14px; display:flex; flex-direction:column; align-items:center; justify-content:center; font-size:32px; color:#111; }
+  .die small { font-size:11px; font-weight:600; }
+  .Verde { background:var(--acc); } .Amarelo { background:var(--yel); } .Vermelho { background:var(--red); color:#fff; }
+  table { width:100%; border-collapse:collapse; } td, th { padding:6px 4px; text-align:left; } th { color:var(--mut); font-weight:500; font-size:13px; }
+  .vez { color:var(--acc); font-weight:700; } .elim { text-decoration:line-through; color:var(--mut); }
+  .erro { color:#ff8a80; min-height:20px; }
+  .code { font-size:26px; letter-spacing:3px; font-weight:700; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<h1>🧟 Zombie Dice</h1>
+<div class="mut">Coma 13 cérebros. Três tiros no turno e você está fora.</div>
+
+<div id="entrada" class="card">
+  <input id="nome" placeholder="Seu nome" autocomplete="nickname">
+  <button id="criar">Criar sala</button>
+  <div class="row" style="margin-top:12px">
+    <input id="codigo" placeholder="Código da sala" autocapitalize="characters" style="flex:2">
+    <button id="entrar" class="sec" style="flex:1;margin-top:6px">Entrar</button>
+  </div>
+</div>
+
+<div id="mesa" class="hidden">
+  <div class="card">
+    <div class="mut">Sala</div>
+    <div class="code" id="sala"></div>
+    <div class="mut" id="status"></div>
+  </div>
+  <div class="card">
+    <div class="dice" id="dados"></div>
+    <div class="mut" id="turno" style="text-align:center"></div>
+    <div class="row">
+      <button id="rolar">Rolar</button>
+      <button id="parar" class="sec">Parar</button>
+    </div>
+  </div>
+  <div class="card">
+    <table><thead><tr><th>Jogador</th><th>🧠</th><th>💥</th></tr></thead><tbody id="placar"></tbody></table>
+  </div>
+</div>
+<div class="erro" id="erro"></div>
+
+<div class="card">
+  <div class="mut">🏆 Ranking global (Elo)</div>
+  <table><thead><tr><th>#</th><th>Jogador</th><th>Elo</th><th>Vitórias</th></tr></thead><tbody id="ranking"></tbody></table>
+  <div class="mut" id="voce"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+const ICONE = { C: "🧠", P: "👣", T: "💥" };
+// O mesmo servidor serve esta página e o WebSocket; ?ws=porta aponta para outra porta (testes).
+const wsPort = new URLSearchParams(location.search).get("ws");
+const wsUrl = (location.protocol === "https:" ? "wss://" : "ws://") +
+  (wsPort ? `${location.hostname}:${wsPort}` : location.host);
+// Identidade deste navegador no ranking com Elo: gerada uma vez e guardada.
+const jogadorId = localStorage.getItem("zd-jogador-id") ||
+  (crypto.randomUUID ? crypto.randomUUID() : "web-" + Math.random().toString(36).slice(2) + Date.now().toString(36));
+localStorage.setItem("zd-jogador-id", jogadorId);
+let ws, eu = null;
+
+$("nome").value = localStorage.getItem("zd-nome") || "";
+
+function conectar(primeira) {
+  const nome = $("nome").value.trim();
+  if (!nome) { $("erro").textContent = "Informe seu nome."; return; }
+  localStorage.setItem("zd-nome", nome);
+  desenhar.fimVisto = false;
+  eu = nome;
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => ws.send(JSON.stringify(Object.assign({ nome, jogador_id: jogadorId }, primeira)));
+  ws.onmessage = ev => {
+    const msg = JSON.parse(ev.data);
+    $("erro").textContent = msg.erro || "";
+    const estado = msg.erro ? msg.estado : msg;
+    if (estado) desenhar(estado);
+  };
+  ws.onclose = () => { $("erro").textContent = "Conexão encerrada."; };
+  ws.onerror = () => { $("erro").textContent = "Não consegui falar com o servidor."; };
+}
+
+function desenhar(e) {
+  $("entrada").classList.add("hidden");
+  $("mesa").classList.remove("hidden");
+  $("sala").textContent = e.sala;
+  const fim = e.encerrada ?? !!e.vencedor;
+  const minhaVez = e.jogador_atual === eu && !fim;
+  const meuElo = e.elo && e.elo[eu] !== undefined ? ` (${e.elo[eu] >= 0 ? "+" : ""}${e.elo[eu]} Elo)` : "";
+  if (e.vencedor) $("status").textContent = `🏆 ${e.vencedor} venceu!${meuElo}`;
+  else if (fim) $("status").textContent = `Todos foram eliminados.${meuElo}`;
+  if (fim && !desenhar.fimVisto) { desenhar.fimVisto = true; carregarRanking(); }
+  else if (!e.iniciada) $("status").textContent = "Esperando mais jogadores (passe o código da sala).";
+  else $("status").textContent = minhaVez ? "Sua vez!" : `Vez de ${e.jogador_atual}`;
+  $("rolar").disabled = $("parar").disabled = !minhaVez;
+
+  const r = e.resultado;
+  $("dados").innerHTML = r ? r.faces.map((f, i) =>
+    `<div class="die ${r.cores[i]}">${ICONE[f]}<small>${r.cores[i]}</small></div>`).join("") : "";
+  const t = e.turno;
+  $("turno").textContent = e.iniciada ? `Turno: ${t.cerebro} 🧠 · ${t.passo} 👣 · ${t.tiro} 💥` : "";
+
+  $("placar").innerHTML = e.jogadores.map(n => {
+    const p = e.placar[n] || { cerebro: 0, tiro: 0 };
+    const cls = e.eliminados.includes(n) ? "elim" : (n === e.jogador_atual ? "vez" : "");
+    return `<tr class="${cls}"><td>${esc(n)}${n === eu ? " (você)" : ""}</td><td>${p.cerebro}</td><td>${p.tiro}</td></tr>`;
+  }).join("");
+}
+
+async function carregarRanking() {
+  try {
+    const r = await (await fetch(`/ranking?limite=10&jogador=${encodeURIComponent(jogadorId)}`)).json();
+    $("ranking").innerHTML = r.ranking.length ? r.ranking.map(j =>
+      `<tr${j.nome === eu ? ' class="vez"' : ""}><td>${j.posicao}</td><td>${esc(j.nome)}</td><td>${j.elo}</td><td>${j.vitorias}/${j.partidas}</td></tr>`).join("")
+      : `<tr><td colspan="4" class="mut">Ninguém ainda. Termine uma partida para entrar.</td></tr>`;
+    $("voce").textContent = r.voce ? `Você: ${r.voce.posicao}º lugar, Elo ${r.voce.elo}` : "";
+  } catch { $("voce").textContent = "Ranking indisponível."; }
+}
+carregarRanking();
+
+$("criar").onclick = () => conectar({ acao: "criar" });
+$("entrar").onclick = () => conectar({ acao: "entrar", sala: $("codigo").value.trim() });
+$("rolar").onclick = () => ws.send(JSON.stringify({ acao: "rolar" }));
+$("parar").onclick = () => ws.send(JSON.stringify({ acao: "parar" }));
+</script>
+</body>
+</html>
