@@ -1,8 +1,11 @@
 """Servidor HTTP e WebSocket autoritativo para partidas Zombie Dice.
 
 Protocolo WebSocket: primeiro JSON {"acao":"criar|entrar", "nome":...,
-"sala":...}; em seguida {"acao":"rolar|parar"}. Cada resposta inclui o
-estado completo e é enviada a todos os clientes da sala.
+"sala":..., "jogador_id":...}; em seguida {"acao":"rolar|parar"}. Cada resposta
+inclui o estado completo e é enviada a todos os clientes da sala.
+
+`jogador_id` é opcional: quem o envia entra no ranking global com Elo (ranking.py)
+quando a partida termina. HTTP GET /ranking?limite=50&jogador=<id> devolve a tabela.
 """
 
 import asyncio
@@ -12,8 +15,10 @@ import json
 import random
 import secrets
 import struct
+from urllib.parse import parse_qs, urlparse
 
 import jogo
+import ranking as ranking_elo
 
 
 class ErroAcao(ValueError):
@@ -38,6 +43,8 @@ class Sala:
         self.resultado = None
         self.jogadas = 0
         self.motivo_fim = None  # None, "vitoria" ou "todos_eliminados"
+        self.ids = {}           # nome -> jogador_id, para o ranking
+        self.variacao_elo = None  # {nome: variação} depois que a partida termina
 
     @property
     def encerrada(self):
@@ -65,6 +72,7 @@ class Sala:
             "resultado": self.resultado,
             "encerrada": self.encerrada,
             "motivo_fim": self.motivo_fim,
+            "elo": self.variacao_elo,
         }
         # O estado público contém apenas o necessário para desenhar a mesa.
         # O tubo, os dados pendentes e a semente pertencem ao servidor.
@@ -74,20 +82,24 @@ class Sala:
 
 
 class ServidorPartidas:
-    def __init__(self, rng=random):
+    def __init__(self, rng=random, ranking=None):
         self.salas = {}
         self.rng = rng
+        self.ranking = ranking  # ranking_elo.Ranking, ou None para não registrar
 
-    def criar(self, nome):
+    def criar(self, nome, jogador_id=None):
         nome = self._nome(nome)
+        jogador_id = self._id(jogador_id)
         codigo = secrets.token_urlsafe(5).upper()
         while codigo in self.salas:
             codigo = secrets.token_urlsafe(5).upper()
         sala = Sala(codigo, nome)
+        if jogador_id:
+            sala.ids[nome] = jogador_id
         self.salas[codigo] = sala
         return sala
 
-    def entrar(self, codigo, nome):
+    def entrar(self, codigo, nome, jogador_id=None):
         sala = self.salas.get(str(codigo).upper())
         if not sala:
             raise ErroAcao("sala não encontrada")
@@ -97,7 +109,12 @@ class ServidorPartidas:
             raise ErroAcao("nome já está nesta sala")
         if len(sala.nomes) >= 8:
             raise ErroAcao("sala cheia: máximo de 8 jogadores")
+        jogador_id = self._id(jogador_id)
+        if jogador_id and jogador_id in sala.ids.values():
+            raise ErroAcao("este jogador já está nesta sala")
         sala.nomes.append(nome)
+        if jogador_id:
+            sala.ids[nome] = jogador_id
         if len(sala.nomes) >= 2:
             if sala.partida is None:
                 sala.partida = jogo.Partida(sala.nomes, random=self.rng)
@@ -141,7 +158,18 @@ class ServidorPartidas:
             self._avancar(sala)
         else:
             raise ErroAcao("ação desconhecida: use rolar ou parar")
+        if sala.encerrada:
+            self._registrar_fim(sala)
         return sala.estado()
+
+    def _registrar_fim(self, sala):
+        """Uma vez por partida: atualiza o Elo de quem jogou com jogador_id."""
+        if sala.variacao_elo is not None or self.ranking is None:
+            return
+        participantes = [(sala.ids[n], n) for n in sala.nomes if n in sala.ids]
+        vencedor = sala.ids.get(sala.partida.vencedor) if sala.partida.vencedor else None
+        delta = self.ranking.registrar_partida(participantes, vencedor)
+        sala.variacao_elo = {nome: delta[jid] for nome, jid in sala.ids.items() if jid in delta}
 
     @staticmethod
     def _avancar(sala):
@@ -157,6 +185,14 @@ class ServidorPartidas:
         else:
             # Ninguém pode mais jogar: a partida termina sem vencedor.
             sala.motivo_fim = "todos_eliminados"
+
+    @staticmethod
+    def _id(jogador_id):
+        if jogador_id is None:
+            return None
+        if not ranking_elo.id_valido(jogador_id):
+            raise ErroAcao("jogador_id inválido")
+        return jogador_id
 
     @staticmethod
     def _nome(nome):
@@ -199,6 +235,8 @@ class ServidorHTTPWebSocket:
                 headers[chave.lower()] = valor.strip()
             if headers.get("upgrade", "").lower() == "websocket":
                 await self._websocket(reader, writer, headers)
+            elif len(partes) >= 2 and partes[0] == "GET" and urlparse(partes[1]).path == "/ranking":
+                await self._resposta(writer, 200, self._ranking(partes[1]))
             elif len(partes) >= 2 and partes[1] == "/health":
                 await self._resposta(writer, 200, {"status": "ok"})
             elif len(partes) >= 2 and partes[1] == "/rooms" and partes[0] == "POST":
@@ -219,6 +257,18 @@ class ServidorHTTPWebSocket:
                     await writer.wait_closed()
                 except ConnectionError:
                     pass
+
+    def _ranking(self, alvo):
+        tabela = self.gerenciador.ranking
+        if tabela is None:
+            return {"ranking": [], "voce": None}
+        consulta = parse_qs(urlparse(alvo).query)
+        try:
+            limite = int(consulta.get("limite", ["50"])[0])
+        except ValueError:
+            limite = 50
+        jogador = consulta.get("jogador", [None])[0]
+        return {"ranking": tabela.top(limite), "voce": tabela.jogador(jogador) if jogador else None}
 
     async def _resposta(self, writer, status, payload):
         corpo = json.dumps(payload, ensure_ascii=False).encode()
@@ -267,10 +317,11 @@ class ServidorHTTPWebSocket:
                     acao = dados.get("acao")
                     if sala is None:
                         if acao == "criar":
-                            sala = self.gerenciador.criar(dados.get("nome"))
+                            sala = self.gerenciador.criar(dados.get("nome"), dados.get("jogador_id"))
                             nome = sala.nomes[0]
                         elif acao == "entrar":
-                            sala = self.gerenciador.entrar(dados.get("sala"), dados.get("nome"))
+                            sala = self.gerenciador.entrar(dados.get("sala"), dados.get("nome"),
+                                                           dados.get("jogador_id"))
                             nome = sala.nomes[-1]
                         else:
                             raise ErroAcao("primeira ação deve ser criar ou entrar")
@@ -332,8 +383,9 @@ class ServidorHTTPWebSocket:
         return opcode, dados
 
 
-async def servir(host="127.0.0.1", port=8765):
-    servidor = ServidorHTTPWebSocket(host, port)
+async def servir(host="127.0.0.1", port=8765, caminho_ranking="ranking.sqlite3"):
+    gerenciador = ServidorPartidas(ranking=ranking_elo.Ranking(caminho_ranking))
+    servidor = ServidorHTTPWebSocket(host, port, gerenciador)
     await servidor.iniciar()
     async with servidor._server:
         await servidor._server.serve_forever()
@@ -343,5 +395,7 @@ if __name__ == "__main__":
     import os
 
     # No container, ZD_HOST=0.0.0.0; fora dele o padrão continua só local.
+    # ZD_RANKING: arquivo SQLite do ranking; no container fica no volume /data.
     asyncio.run(servir(os.environ.get("ZD_HOST", "127.0.0.1"),
-                       int(os.environ.get("ZD_PORT", "8765"))))
+                       int(os.environ.get("ZD_PORT", "8765")),
+                       os.environ.get("ZD_RANKING", "ranking.sqlite3")))

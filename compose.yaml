@@ -7,3 +7,8 @@ services:
     # Aberto na rede: o app aponta para ws://<IP desta máquina>:8000
     ports:
       - "8000:8000"
+    volumes:
+      - ranking:/data   # o ranking com Elo sobrevive a rebuild e restart
+
+volumes:
+  ranking:
