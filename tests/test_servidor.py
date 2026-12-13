@@ -129,7 +129,10 @@ class TestServidorWebSocket(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         for reader, writer in self.clientes:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
         await self.app.fechar()
 
     async def conectar(self):
@@ -164,6 +167,76 @@ class TestServidorWebSocket(unittest.IsolatedAsyncioTestCase):
             tamanho = struct.unpack("!H", await reader.readexactly(2))[0]
         dados = await asyncio.wait_for(reader.readexactly(tamanho), 2)
         return json.loads(dados)
+
+    async def quadro(self, writer, primeiro_byte, dados=b""):
+        """Envia um quadro cru, mascarado como faz um cliente."""
+        mascara = os.urandom(4)
+        if len(dados) < 126:
+            cab = bytes((primeiro_byte, 0x80 | len(dados)))
+        elif len(dados) < 65536:
+            cab = bytes((primeiro_byte, 0x80 | 126)) + struct.pack("!H", len(dados))
+        else:
+            cab = bytes((primeiro_byte, 0x80 | 127)) + struct.pack("!Q", len(dados))
+        writer.write(cab + mascara + bytes(b ^ mascara[i % 4] for i, b in enumerate(dados)))
+        await writer.drain()
+
+    async def receber_quadro(self, reader):
+        """Devolve (opcode, dados) do próximo quadro do servidor."""
+        cab = await asyncio.wait_for(reader.readexactly(2), 2)
+        tamanho = cab[1] & 0x7f
+        if tamanho == 126:
+            tamanho = struct.unpack("!H", await reader.readexactly(2))[0]
+        dados = await asyncio.wait_for(reader.readexactly(tamanho), 2)
+        return cab[0] & 0x0f, dados
+
+    async def assert_fechou(self, reader, codigo):
+        opcode, dados = await self.receber_quadro(reader)
+        self.assertEqual(opcode, 0x8)
+        self.assertEqual(struct.unpack("!H", dados[:2])[0], codigo)
+        try:
+            self.assertEqual(await asyncio.wait_for(reader.read(), 2), b"")
+        except ConnectionResetError:
+            pass  # o servidor fechou com dados do cliente ainda não lidos: o TCP manda RST
+
+    async def test_ping_recebe_pong_com_os_mesmos_dados(self):
+        reader, writer = await self.conectar()
+        await self.quadro(writer, 0x89, b"oi")
+        self.assertEqual(await self.receber_quadro(reader), (0xA, b"oi"))
+
+    async def test_pong_e_ignorado_e_a_conexao_continua(self):
+        reader, writer = await self.conectar()
+        await self.quadro(writer, 0x8A, b"x")
+        await self.enviar(writer, {"acao": "criar", "nome": "Ana"})
+        self.assertEqual((await self.receber(reader))["jogadores"], ["Ana"])
+
+    async def test_quadro_binario_fecha_com_1003(self):
+        reader, writer = await self.conectar()
+        await self.quadro(writer, 0x82, b"{}")
+        await self.assert_fechou(reader, 1003)
+
+    async def test_mensagem_fragmentada_fecha_com_1003(self):
+        reader, writer = await self.conectar()
+        await self.quadro(writer, 0x01, b'{"acao":')  # texto sem FIN
+        await self.assert_fechou(reader, 1003)
+
+    async def test_mensagem_grande_fecha_com_1009(self):
+        reader, writer = await self.conectar()
+        await self.quadro(writer, 0x81, b" " * 70000)
+        await self.assert_fechou(reader, 1009)
+
+    async def test_fechamento_do_cliente_recebe_fechamento(self):
+        reader, writer = await self.conectar()
+        await self.quadro(writer, 0x88, struct.pack("!H", 1000))
+        await self.assert_fechou(reader, 1000)
+
+    async def test_json_que_nao_e_objeto_recebe_erro_e_conexao_continua(self):
+        reader, writer = await self.conectar()
+        for cru, erro in ((b"[]", "objeto JSON"), (b'"x"', "objeto JSON"), (b"{", "JSON válido")):
+            await self.quadro(writer, 0x81, cru)
+            resposta = await self.receber(reader)
+            self.assertIn(erro, resposta["erro"])
+        await self.enviar(writer, {"acao": "criar", "nome": "Ana"})
+        self.assertEqual((await self.receber(reader))["jogadores"], ["Ana"])
 
     async def test_tres_jogadores_recebem_estado_comum_e_recusa_pela_rede(self):
         r1, w1 = await self.conectar()

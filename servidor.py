@@ -12,13 +12,21 @@ import json
 import random
 import secrets
 import struct
-from urllib.parse import urlparse
 
 import jogo
 
 
 class ErroAcao(ValueError):
     """Ação inválida, recusada sem alterar a partida."""
+
+
+class MensagemGrande(ValueError):
+    """Quadro WebSocket acima de TAMANHO_MAXIMO."""
+
+
+# Opcodes WebSocket (RFC 6455, §5.2)
+OP_CONTINUACAO, OP_TEXTO, OP_FECHAR, OP_PING, OP_PONG = 0x0, 0x1, 0x8, 0x9, 0xA
+TAMANHO_MAXIMO = 65536
 
 
 class Sala:
@@ -232,11 +240,30 @@ class ServidorHTTPWebSocket:
         sala = nome = None
         try:
             while True:
-                mensagem = await self._ler_frame(reader)
-                if mensagem is None:
+                try:
+                    opcode, dados_frame = await self._ler_frame(reader)
+                except MensagemGrande:
+                    await self._fechar_ws(writer, 1009, "mensagem muito grande")
+                    return
+                if opcode == OP_FECHAR:
+                    await self._fechar_ws(writer, 1000)
+                    return
+                if opcode == OP_PING:
+                    await self._quadro(writer, OP_PONG, dados_frame)
+                    continue
+                if opcode == OP_PONG:
+                    continue
+                if opcode != OP_TEXTO:
+                    # Binário, continuação (mensagem fragmentada) ou opcode desconhecido.
+                    await self._fechar_ws(writer, 1003, "só mensagens de texto JSON")
                     return
                 try:
-                    dados = json.loads(mensagem)
+                    try:
+                        dados = json.loads(dados_frame.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        raise ErroAcao("mensagem não é JSON válido")
+                    if not isinstance(dados, dict):
+                        raise ErroAcao("mensagem deve ser um objeto JSON")
                     acao = dados.get("acao")
                     if sala is None:
                         if acao == "criar":
@@ -254,6 +281,8 @@ class ServidorHTTPWebSocket:
                         await self._broadcast(sala)
                 except (ErroAcao, ValueError, TypeError) as exc:
                     await self._enviar(writer, {"erro": str(exc), "estado": sala.estado() if sala else None})
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
         finally:
             if sala:
                 sala.clientes.discard(writer)
@@ -264,34 +293,43 @@ class ServidorHTTPWebSocket:
 
     async def _enviar(self, writer, payload):
         dados = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
+        await self._quadro(writer, OP_TEXTO, dados)
+
+    async def _quadro(self, writer, opcode, dados=b""):
+        """Envia um quadro final (FIN) sem máscara, como manda a RFC 6455 para o servidor."""
         tamanho = len(dados)
         if tamanho < 126:
-            cabecalho = bytes((0x81, tamanho))
+            cabecalho = bytes((0x80 | opcode, tamanho))
         elif tamanho < 65536:
-            cabecalho = bytes((0x81, 126)) + struct.pack("!H", tamanho)
+            cabecalho = bytes((0x80 | opcode, 126)) + struct.pack("!H", tamanho)
         else:
-            cabecalho = bytes((0x81, 127)) + struct.pack("!Q", tamanho)
+            cabecalho = bytes((0x80 | opcode, 127)) + struct.pack("!Q", tamanho)
         writer.write(cabecalho + dados)
         await writer.drain()
 
+    async def _fechar_ws(self, writer, codigo, motivo=""):
+        try:
+            await self._quadro(writer, OP_FECHAR, struct.pack("!H", codigo) + motivo.encode()[:120])
+        except ConnectionError:
+            pass
+
     async def _ler_frame(self, reader):
+        """Lê um quadro e devolve (opcode, dados). Mensagem fragmentada vira OP_CONTINUACAO."""
         cab = await reader.readexactly(2)
-        opcode, tamanho = cab[0] & 0x0F, cab[1] & 0x7F
-        if opcode == 8:
-            return None
+        fin, opcode, tamanho = cab[0] & 0x80, cab[0] & 0x0F, cab[1] & 0x7F
         if tamanho == 126:
             tamanho = struct.unpack("!H", await reader.readexactly(2))[0]
         elif tamanho == 127:
             tamanho = struct.unpack("!Q", await reader.readexactly(8))[0]
-        if tamanho > 65536:
-            raise ValueError("mensagem muito grande")
+        if tamanho > TAMANHO_MAXIMO:
+            raise MensagemGrande()
         mascara = await reader.readexactly(4) if cab[1] & 0x80 else None
         dados = await reader.readexactly(tamanho)
         if mascara:
             dados = bytes(byte ^ mascara[i % 4] for i, byte in enumerate(dados))
-        if opcode == 9:
-            return "{}"  # ping: o estado corrente serve como resposta ao cliente
-        return dados.decode("utf-8") if opcode == 1 else None
+        if not fin:
+            return OP_CONTINUACAO, dados  # fragmentação não é suportada
+        return opcode, dados
 
 
 async def servir(host="127.0.0.1", port=8765):
